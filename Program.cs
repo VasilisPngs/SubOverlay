@@ -47,7 +47,8 @@ public sealed class AppConfig
 {
     public string Provider { get; set; } = "gemini";
     public string ApiKey { get; set; } = "";
-    public string GeminiModel { get; set; } = "gemini-2.5-flash-lite";
+    public string GeminiModel { get; set; } = "gemini-helium";
+    public string GeminiThinkingLevel { get; set; } = "minimal";
     public string TargetLanguage { get; set; } = "el";
     public int PollIntervalMs { get; set; } = 300;
     public float FontSize { get; set; } = 18f;
@@ -260,6 +261,19 @@ public sealed class CloudTranslator : IDisposable
             }
         }
 
+        var generationConfig = new Dictionary<string, object>
+        {
+            ["maxOutputTokens"] = 512
+        };
+
+        if (!string.IsNullOrWhiteSpace(config.GeminiThinkingLevel))
+        {
+            generationConfig["thinkingConfig"] = new Dictionary<string, object>
+            {
+                ["thinkingLevel"] = config.GeminiThinkingLevel.Trim().ToLowerInvariant()
+            };
+        }
+
         var payload = new
         {
             system_instruction = new
@@ -283,11 +297,7 @@ public sealed class CloudTranslator : IDisposable
                 new { category = "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold = "BLOCK_NONE" },
                 new { category = "HARM_CATEGORY_DANGEROUS_CONTENT", threshold = "BLOCK_NONE" }
             },
-            generationConfig = new
-            {
-                temperature = 0.1,
-                maxOutputTokens = 256
-            }
+            generationConfig
         };
 
         using var req = new HttpRequestMessage(HttpMethod.Post, url);
@@ -317,10 +327,28 @@ public sealed class CloudTranslator : IDisposable
             candidates.GetArrayLength() > 0 &&
             candidates[0].TryGetProperty("content", out var contentEl) &&
             contentEl.TryGetProperty("parts", out var parts) &&
-            parts.GetArrayLength() > 0 &&
-            parts[0].TryGetProperty("text", out var textEl))
+            parts.GetArrayLength() > 0)
         {
-            var result = textEl.GetString()?.Trim();
+            var sb = new StringBuilder();
+            foreach (var part in parts.EnumerateArray())
+            {
+                if (part.TryGetProperty("thought", out var thoughtEl) &&
+                    thoughtEl.ValueKind == JsonValueKind.True)
+                {
+                    continue;
+                }
+
+                if (part.TryGetProperty("text", out var textEl))
+                {
+                    var piece = textEl.GetString();
+                    if (!string.IsNullOrEmpty(piece))
+                    {
+                        sb.Append(piece);
+                    }
+                }
+            }
+
+            var result = sb.ToString().Trim();
             if (!string.IsNullOrWhiteSpace(result))
             {
                 if (useContext)
