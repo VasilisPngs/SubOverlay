@@ -48,6 +48,7 @@ public sealed class AppConfig
     public string Provider { get; set; } = "gemini";
     public string ApiKey { get; set; } = "";
     public string GeminiModel { get; set; } = "gemini-helium";
+    public string GeminiFallbackModel { get; set; } = "gemini-3.5-flash-lite";
     public string GeminiThinkingLevel { get; set; } = "minimal";
     public string TargetLanguage { get; set; } = "el";
     public int PollIntervalMs { get; set; } = 300;
@@ -187,21 +188,22 @@ public readonly record struct TranslateResult(string? Text, string? Notice);
 
 public sealed class CloudTranslator : IDisposable
 {
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(8) };
+    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(10) };
     private readonly Queue<string> _recentLines = new();
     private readonly object _historyLock = new();
-    private DateTime _cooldownUntil = DateTime.MinValue;
+    private readonly ConcurrentDictionary<string, DateTime> _modelCooldowns = new(StringComparer.OrdinalIgnoreCase);
+
+    private bool IsCoolingDown(string key) =>
+        _modelCooldowns.TryGetValue(key, out var until) && DateTime.UtcNow < until;
+
+    private void SetCooldown(string key, int seconds) =>
+        _modelCooldowns[key] = DateTime.UtcNow.AddSeconds(seconds);
 
     public async Task<TranslateResult> TranslateAsync(string text, AppConfig config, bool useContext, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(config.ApiKey))
         {
             return new TranslateResult(null, "Set ApiKey in config.json");
-        }
-
-        if (DateTime.UtcNow < _cooldownUntil)
-        {
-            return new TranslateResult(null, null);
         }
 
         return config.Provider.Equals("google_cloud", StringComparison.OrdinalIgnoreCase)
@@ -211,6 +213,11 @@ public sealed class CloudTranslator : IDisposable
 
     private async Task<TranslateResult> TranslateGoogleCloudAsync(string text, AppConfig config, CancellationToken ct)
     {
+        if (IsCoolingDown("google_cloud"))
+        {
+            return new TranslateResult(null, null);
+        }
+
         var url = $"https://translation.googleapis.com/language/translate/v2?key={Uri.EscapeDataString(config.ApiKey)}";
         var payload = new
         {
@@ -224,7 +231,7 @@ public sealed class CloudTranslator : IDisposable
         using var response = await _http.PostAsync(url, content, ct);
         if (response.StatusCode == HttpStatusCode.TooManyRequests)
         {
-            _cooldownUntil = DateTime.UtcNow.AddSeconds(4);
+            SetCooldown("google_cloud", 4);
             return new TranslateResult(null, "API 429: Rate limit");
         }
 
@@ -248,7 +255,48 @@ public sealed class CloudTranslator : IDisposable
 
     private async Task<TranslateResult> TranslateGeminiAsync(string text, AppConfig config, bool useContext, CancellationToken ct)
     {
-        var url = $"https://generativelanguage.googleapis.com/v1beta/models/{config.GeminiModel}:generateContent";
+        string primary = string.IsNullOrWhiteSpace(config.GeminiModel)
+            ? "gemini-helium"
+            : config.GeminiModel.Trim();
+
+        string fallback = config.GeminiFallbackModel?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(fallback) || fallback.Equals(primary, StringComparison.OrdinalIgnoreCase))
+        {
+            fallback = primary.Equals("gemini-3.5-flash-lite", StringComparison.OrdinalIgnoreCase)
+                ? "gemini-helium"
+                : "gemini-3.5-flash-lite";
+        }
+
+        bool primaryCooling = IsCoolingDown(primary);
+        bool fallbackCooling = IsCoolingDown(fallback);
+
+        if (primaryCooling && fallbackCooling)
+        {
+            return new TranslateResult(null, null);
+        }
+
+        if (!primaryCooling)
+        {
+            var (res, shouldFallback) = await SendGeminiRequestAsync(primary, text, config, useContext, true, ct);
+            if (!string.IsNullOrWhiteSpace(res.Text) || !shouldFallback || fallbackCooling)
+            {
+                return res;
+            }
+        }
+
+        var (fbRes, _) = await SendGeminiRequestAsync(fallback, text, config, useContext, false, ct);
+        return fbRes;
+    }
+
+    private async Task<(TranslateResult Result, bool ShouldFallback)> SendGeminiRequestAsync(
+        string model,
+        string text,
+        AppConfig config,
+        bool useContext,
+        bool isPrimary,
+        CancellationToken ct)
+    {
+        var url = $"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent";
         string userPrompt = text;
         if (useContext)
         {
@@ -300,73 +348,98 @@ public sealed class CloudTranslator : IDisposable
             generationConfig
         };
 
-        using var req = new HttpRequestMessage(HttpMethod.Post, url);
-        req.Headers.Add("x-goog-api-key", config.ApiKey);
-        req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+        using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        reqCts.CancelAfter(TimeSpan.FromSeconds(5));
 
-        using var response = await _http.SendAsync(req, ct);
-        if (response.StatusCode == HttpStatusCode.TooManyRequests)
+        try
         {
-            _cooldownUntil = DateTime.UtcNow.AddSeconds(4);
-            return new TranslateResult(null, "API 429: Rate limit");
-        }
+            using var req = new HttpRequestMessage(HttpMethod.Post, url);
+            req.Headers.Add("x-goog-api-key", config.ApiKey);
+            req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 
-        if (response.StatusCode == HttpStatusCode.NotFound)
-        {
-            return new TranslateResult(null, $"API 404: Model '{config.GeminiModel}' not found");
-        }
+            using var response = await _http.SendAsync(req, reqCts.Token);
+            int code = (int)response.StatusCode;
 
-        if (!response.IsSuccessStatusCode)
-        {
-            return new TranslateResult(null, $"Gemini API {(int)response.StatusCode}: Check ApiKey/Model");
-        }
-
-        using var stream = await response.Content.ReadAsStreamAsync(ct);
-        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
-        if (doc.RootElement.TryGetProperty("candidates", out var candidates) &&
-            candidates.GetArrayLength() > 0 &&
-            candidates[0].TryGetProperty("content", out var contentEl) &&
-            contentEl.TryGetProperty("parts", out var parts) &&
-            parts.GetArrayLength() > 0)
-        {
-            var sb = new StringBuilder();
-            foreach (var part in parts.EnumerateArray())
+            if (code == 429)
             {
-                if (part.TryGetProperty("thought", out var thoughtEl) &&
-                    thoughtEl.ValueKind == JsonValueKind.True)
-                {
-                    continue;
-                }
-
-                if (part.TryGetProperty("text", out var textEl))
-                {
-                    var piece = textEl.GetString();
-                    if (!string.IsNullOrEmpty(piece))
-                    {
-                        sb.Append(piece);
-                    }
-                }
+                SetCooldown(model, isPrimary ? 20 : 4);
+                return (new TranslateResult(null, "API 429: Rate limit"), true);
             }
 
-            var result = sb.ToString().Trim();
-            if (!string.IsNullOrWhiteSpace(result))
+            if (code == 500 || code == 502 || code == 503 || code == 504)
             {
-                if (useContext)
+                SetCooldown(model, isPrimary ? 30 : 4);
+                return (new TranslateResult(null, $"Gemini API {code}: Server busy"), true);
+            }
+
+            if (code == 404)
+            {
+                SetCooldown(model, isPrimary ? 300 : 10);
+                return (new TranslateResult(null, $"API 404: Model '{model}' not found"), true);
+            }
+
+            if (!response.IsSuccessStatusCode)
+            {
+                return (new TranslateResult(null, $"Gemini API {code}: Check ApiKey/Model"), false);
+            }
+
+            using var stream = await response.Content.ReadAsStreamAsync(reqCts.Token);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: reqCts.Token);
+            if (doc.RootElement.TryGetProperty("candidates", out var candidates) &&
+                candidates.GetArrayLength() > 0 &&
+                candidates[0].TryGetProperty("content", out var contentEl) &&
+                contentEl.TryGetProperty("parts", out var parts) &&
+                parts.GetArrayLength() > 0)
+            {
+                var sb = new StringBuilder();
+                foreach (var part in parts.EnumerateArray())
                 {
-                    lock (_historyLock)
+                    if (part.TryGetProperty("thought", out var thoughtEl) &&
+                        thoughtEl.ValueKind == JsonValueKind.True)
                     {
-                        _recentLines.Enqueue(text);
-                        while (_recentLines.Count > 2)
+                        continue;
+                    }
+
+                    if (part.TryGetProperty("text", out var textEl))
+                    {
+                        var piece = textEl.GetString();
+                        if (!string.IsNullOrEmpty(piece))
                         {
-                            _recentLines.Dequeue();
+                            sb.Append(piece);
                         }
                     }
                 }
-                return new TranslateResult(result, null);
-            }
-        }
 
-        return new TranslateResult(null, null);
+                var result = sb.ToString().Trim();
+                if (!string.IsNullOrWhiteSpace(result))
+                {
+                    if (useContext)
+                    {
+                        lock (_historyLock)
+                        {
+                            _recentLines.Enqueue(text);
+                            while (_recentLines.Count > 2)
+                            {
+                                _recentLines.Dequeue();
+                            }
+                        }
+                    }
+                    return (new TranslateResult(result, null), false);
+                }
+            }
+
+            return (new TranslateResult(null, null), false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            SetCooldown(model, isPrimary ? 15 : 4);
+            return (new TranslateResult(null, "Gemini API timeout"), true);
+        }
+        catch (HttpRequestException)
+        {
+            SetCooldown(model, isPrimary ? 15 : 4);
+            return (new TranslateResult(null, "Gemini API network error"), true);
+        }
     }
 
     public void Dispose() => _http.Dispose();
