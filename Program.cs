@@ -47,7 +47,7 @@ public sealed class AppConfig
 {
     public string Provider { get; set; } = "gemini";
     public string ApiKey { get; set; } = "";
-    public string GeminiModel { get; set; } = "gemini-3.1-flash-lite";
+    public string GeminiModel { get; set; } = "gemini-2.5-flash-lite";
     public string TargetLanguage { get; set; } = "el";
     public int PollIntervalMs { get; set; } = 300;
     public float FontSize { get; set; } = 18f;
@@ -182,6 +182,8 @@ public sealed class ScreenOcr
     }
 }
 
+public readonly record struct TranslateResult(string? Text, string? Notice);
+
 public sealed class CloudTranslator : IDisposable
 {
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(8) };
@@ -189,11 +191,16 @@ public sealed class CloudTranslator : IDisposable
     private readonly object _historyLock = new();
     private DateTime _cooldownUntil = DateTime.MinValue;
 
-    public async Task<string?> TranslateAsync(string text, AppConfig config, bool useContext, CancellationToken ct)
+    public async Task<TranslateResult> TranslateAsync(string text, AppConfig config, bool useContext, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(config.ApiKey) || DateTime.UtcNow < _cooldownUntil)
+        if (string.IsNullOrWhiteSpace(config.ApiKey))
         {
-            return null;
+            return new TranslateResult(null, "Set ApiKey in config.json");
+        }
+
+        if (DateTime.UtcNow < _cooldownUntil)
+        {
+            return new TranslateResult(null, null);
         }
 
         return config.Provider.Equals("google_cloud", StringComparison.OrdinalIgnoreCase)
@@ -201,7 +208,7 @@ public sealed class CloudTranslator : IDisposable
             : await TranslateGeminiAsync(text, config, useContext, ct);
     }
 
-    private async Task<string?> TranslateGoogleCloudAsync(string text, AppConfig config, CancellationToken ct)
+    private async Task<TranslateResult> TranslateGoogleCloudAsync(string text, AppConfig config, CancellationToken ct)
     {
         var url = $"https://translation.googleapis.com/language/translate/v2?key={Uri.EscapeDataString(config.ApiKey)}";
         var payload = new
@@ -217,12 +224,12 @@ public sealed class CloudTranslator : IDisposable
         if (response.StatusCode == HttpStatusCode.TooManyRequests)
         {
             _cooldownUntil = DateTime.UtcNow.AddSeconds(4);
-            return null;
+            return new TranslateResult(null, "API 429: Rate limit");
         }
 
         if (!response.IsSuccessStatusCode)
         {
-            return null;
+            return new TranslateResult(null, $"Google Cloud API {(int)response.StatusCode}");
         }
 
         using var stream = await response.Content.ReadAsStreamAsync(ct);
@@ -232,13 +239,13 @@ public sealed class CloudTranslator : IDisposable
             translations.GetArrayLength() > 0 &&
             translations[0].TryGetProperty("translatedText", out var translated))
         {
-            return translated.GetString()?.Trim();
+            return new TranslateResult(translated.GetString()?.Trim(), null);
         }
 
-        return null;
+        return new TranslateResult(null, null);
     }
 
-    private async Task<string?> TranslateGeminiAsync(string text, AppConfig config, bool useContext, CancellationToken ct)
+    private async Task<TranslateResult> TranslateGeminiAsync(string text, AppConfig config, bool useContext, CancellationToken ct)
     {
         var url = $"https://generativelanguage.googleapis.com/v1beta/models/{config.GeminiModel}:generateContent";
         string userPrompt = text;
@@ -291,12 +298,17 @@ public sealed class CloudTranslator : IDisposable
         if (response.StatusCode == HttpStatusCode.TooManyRequests)
         {
             _cooldownUntil = DateTime.UtcNow.AddSeconds(4);
-            return null;
+            return new TranslateResult(null, "API 429: Rate limit");
+        }
+
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return new TranslateResult(null, $"API 404: Model '{config.GeminiModel}' not found");
         }
 
         if (!response.IsSuccessStatusCode)
         {
-            return null;
+            return new TranslateResult(null, $"Gemini API {(int)response.StatusCode}: Check ApiKey/Model");
         }
 
         using var stream = await response.Content.ReadAsStreamAsync(ct);
@@ -322,11 +334,11 @@ public sealed class CloudTranslator : IDisposable
                         }
                     }
                 }
-                return result;
+                return new TranslateResult(result, null);
             }
         }
 
-        return null;
+        return new TranslateResult(null, null);
     }
 
     public void Dispose() => _http.Dispose();
@@ -748,6 +760,13 @@ internal sealed class TrayAppContext : ApplicationContext
         }
     }
 
+    private void ShowNotice(string text)
+    {
+        var primary = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
+        var box = new Rectangle(primary.Width / 4, primary.Height - 180, primary.Width / 2, 70);
+        _overlay.ShowText(text, box, _config.FontSize);
+    }
+
     private async void OnHotkey(int id)
     {
         if (_busyUi)
@@ -784,11 +803,15 @@ internal sealed class TrayAppContext : ApplicationContext
         }
 
         _config = AppConfig.Load();
+        if (!_ocr.IsReady)
+        {
+            ShowNotice("Windows English OCR missing");
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(_config.ApiKey))
         {
-            var primary = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
-            var box = new Rectangle(primary.Width / 4, primary.Height - 180, primary.Width / 2, 70);
-            _overlay.ShowText("Set ApiKey in config.json", box, _config.FontSize);
+            ShowNotice("Set ApiKey in config.json");
             return;
         }
 
@@ -845,8 +868,17 @@ internal sealed class TrayAppContext : ApplicationContext
 
         var cfg = AppConfig.Load();
         _config = cfg;
+        if (!_ocr.IsReady)
+        {
+            _oneShotVisible = true;
+            ShowNotice("Windows English OCR missing");
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(cfg.ApiKey))
         {
+            _oneShotVisible = true;
+            ShowNotice("Set ApiKey in config.json");
             return;
         }
 
@@ -873,6 +905,8 @@ internal sealed class TrayAppContext : ApplicationContext
         var text = await _ocr.RecognizeAsync(buffer, area.Width, area.Height);
         if (string.IsNullOrEmpty(text))
         {
+            _oneShotVisible = true;
+            _overlay.ShowText("OCR: no text detected", area, cfg.FontSize);
             return;
         }
 
@@ -880,16 +914,22 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             try
             {
-                translated = await _translator.TranslateAsync(text, cfg, false, CancellationToken.None);
+                var res = await _translator.TranslateAsync(text, cfg, false, CancellationToken.None);
+                if (!string.IsNullOrWhiteSpace(res.Text))
+                {
+                    translated = res.Text;
+                    CachePut(text, translated);
+                }
+                else if (!string.IsNullOrWhiteSpace(res.Notice))
+                {
+                    _oneShotVisible = true;
+                    _overlay.ShowText(res.Notice, area, cfg.FontSize);
+                    return;
+                }
             }
             catch
             {
                 return;
-            }
-
-            if (!string.IsNullOrWhiteSpace(translated))
-            {
-                CachePut(text, translated);
             }
         }
 
@@ -950,70 +990,110 @@ internal sealed class TrayAppContext : ApplicationContext
                 cfg = _config;
                 var rect = cfg.SubtitleRegion.ToRectangle();
                 ulong hash = ScreenOcr.CaptureRegion(rect, ref buffer);
+                string textToTranslate = string.Empty;
+
                 if (hash == lastHash)
                 {
-                    await Task.Delay(delayMs, ct);
-                    continue;
-                }
-                lastHash = hash;
-
-                var recognized = await _ocr.RecognizeAsync(buffer, rect.Width, rect.Height);
-                if (string.IsNullOrEmpty(recognized))
-                {
-                    pendingText = string.Empty;
-                    stableTicks = 0;
-                    emptyTicks++;
-                    if (emptyTicks >= 2 && lastShownSource.Length > 0)
+                    if (pendingText.Length > 0)
                     {
-                        lastShownSource = string.Empty;
-                        RunOnUi(() => _overlay.Clear());
+                        stableTicks++;
+                        if (stableTicks >= 2)
+                        {
+                            textToTranslate = pendingText;
+                        }
                     }
-                    await Task.Delay(delayMs, ct);
-                    continue;
-                }
-
-                emptyTicks = 0;
-
-                if (lastShownSource.Length > 0 && TextMatch.Similarity(recognized, lastShownSource) >= 0.90)
-                {
-                    await Task.Delay(delayMs, ct);
-                    continue;
-                }
-
-                if (_cache.TryGetValue(recognized, out var cached))
-                {
-                    lastShownSource = recognized;
-                    pendingText = string.Empty;
-                    stableTicks = 0;
-                    RunOnUi(() => _overlay.ShowText(cached, rect, cfg.FontSize));
-                    await Task.Delay(delayMs, ct);
-                    continue;
-                }
-
-                if (pendingText.Length > 0 && TextMatch.Similarity(recognized, pendingText) >= 0.92)
-                {
-                    stableTicks++;
+                    else
+                    {
+                        await Task.Delay(delayMs, ct);
+                        continue;
+                    }
                 }
                 else
                 {
-                    pendingText = recognized;
-                    stableTicks = 1;
+                    lastHash = hash;
+                    var recognized = await _ocr.RecognizeAsync(buffer, rect.Width, rect.Height);
+                    if (string.IsNullOrEmpty(recognized))
+                    {
+                        pendingText = string.Empty;
+                        stableTicks = 0;
+                        emptyTicks++;
+                        if (emptyTicks >= 2 && lastShownSource.Length > 0)
+                        {
+                            lastShownSource = string.Empty;
+                            RunOnUi(() => _overlay.Clear());
+                        }
+                        await Task.Delay(delayMs, ct);
+                        continue;
+                    }
+
+                    emptyTicks = 0;
+
+                    if (lastShownSource.Length > 0 && TextMatch.Similarity(recognized, lastShownSource) >= 0.90)
+                    {
+                        pendingText = string.Empty;
+                        stableTicks = 0;
+                        await Task.Delay(delayMs, ct);
+                        continue;
+                    }
+
+                    if (_cache.TryGetValue(recognized, out var cached))
+                    {
+                        lastShownSource = recognized;
+                        pendingText = string.Empty;
+                        stableTicks = 0;
+                        RunOnUi(() => _overlay.ShowText(cached, rect, cfg.FontSize));
+                        await Task.Delay(delayMs, ct);
+                        continue;
+                    }
+
+                    if (pendingText.Length > 0 && TextMatch.Similarity(recognized, pendingText) >= 0.92)
+                    {
+                        stableTicks++;
+                        if (stableTicks >= 2)
+                        {
+                            textToTranslate = recognized;
+                        }
+                    }
+                    else
+                    {
+                        pendingText = recognized;
+                        stableTicks = 1;
+                    }
                 }
 
-                if (stableTicks < 2)
+                if (textToTranslate.Length == 0)
                 {
                     await Task.Delay(delayMs, ct);
                     continue;
                 }
 
-                var translated = await _translator.TranslateAsync(recognized, cfg, true, ct);
-                if (!string.IsNullOrWhiteSpace(translated) && !ct.IsCancellationRequested && !_oneShotVisible)
+                if (_cache.TryGetValue(textToTranslate, out var cachedPending))
                 {
-                    CachePut(recognized, translated);
-                    lastShownSource = recognized;
+                    lastShownSource = textToTranslate;
                     pendingText = string.Empty;
                     stableTicks = 0;
-                    RunOnUi(() => _overlay.ShowText(translated, rect, cfg.FontSize));
+                    RunOnUi(() => _overlay.ShowText(cachedPending, rect, cfg.FontSize));
+                    await Task.Delay(delayMs, ct);
+                    continue;
+                }
+
+                var result = await _translator.TranslateAsync(textToTranslate, cfg, true, ct);
+                if (!ct.IsCancellationRequested && !_oneShotVisible)
+                {
+                    if (!string.IsNullOrWhiteSpace(result.Text))
+                    {
+                        CachePut(textToTranslate, result.Text);
+                        lastShownSource = textToTranslate;
+                        pendingText = string.Empty;
+                        stableTicks = 0;
+                        RunOnUi(() => _overlay.ShowText(result.Text, rect, cfg.FontSize));
+                    }
+                    else if (!string.IsNullOrWhiteSpace(result.Notice))
+                    {
+                        pendingText = string.Empty;
+                        stableTicks = 0;
+                        RunOnUi(() => _overlay.ShowText(result.Notice, rect, cfg.FontSize));
+                    }
                 }
             }
             catch (OperationCanceledException)
